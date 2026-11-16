@@ -131,4 +131,6 @@ Everything the popup writes lives on this widget's `shell.json` layout entry
    automatically. Use the gear icon to configure it. The first Save adds the
    plugin's block to `~/.config/hypr/monitors.lua` by itself.
 
-Requires Omarchy 3.4+ (Lua Hyprland config, `o.rebind`, `o.workspaces`).
+Requires Omarchy 3.4+ (Lua Hyprland config, `o.rebind`, `o.workspaces`). Pasting into the
+settings fields uses `wl-paste` (part of `wl-clipboard`, already on Omarchy), reading at most
+64 bytes. Workspace ids accepted in the fields are 1-100.

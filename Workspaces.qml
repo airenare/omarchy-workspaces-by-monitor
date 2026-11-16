@@ -357,27 +357,19 @@ BarWidget {
     return ids.join(",")
   }
 
+  // Workspace ids outside 1..maxWorkspaceId are ignored, and every range is
+  // clamped to that window *before* it is expanded, so a typed or pasted
+  // "1-9999999999" costs at most maxWorkspaceId steps. The field's own
+  // maximumLength (idsFieldMaxLength) bounds how many parts a field can hold.
+  readonly property int maxWorkspaceId: 100
+  readonly property int idsFieldMaxLength: 64
+
   function parseIdsText(text) {
     var trimmed = String(text || "").trim()
     if (trimmed === "" || trimmed === "*") return "*"
-    var ids = []
-    var parts = trimmed.split(",")
-    for (var i = 0; i < parts.length; i++) {
-      var part = parts[i].trim()
-      if (part === "") continue
-      var rangeMatch = part.match(/^(\d+)\s*-\s*(\d+)$/)
-      if (rangeMatch) {
-        var start = parseInt(rangeMatch[1], 10)
-        var end = parseInt(rangeMatch[2], 10)
-        if (start > end) { var t = start; start = end; end = t }
-        for (var n = start; n <= end; n++) {
-          if (ids.indexOf(n) === -1) ids.push(n)
-        }
-      } else {
-        var num = parseInt(part, 10)
-        if (isFinite(num) && ids.indexOf(num) === -1) ids.push(num)
-      }
-    }
+    var ids = root.rawIdOccurrences(trimmed).filter(function(id, i, all) {
+      return all.indexOf(id) === i
+    })
     ids.sort(function(a, b) { return a - b })
     return ids
   }
@@ -387,7 +379,7 @@ BarWidget {
   // the duplicate-workspace validation below needs to catch a number typed
   // twice into one field, not just the same number across two fields.
   function rawIdOccurrences(text) {
-    var trimmed = String(text || "").trim()
+    var trimmed = String(text || "").trim().slice(0, root.idsFieldMaxLength)
     if (trimmed === "" || trimmed === "*") return []
     var ids = []
     var parts = trimmed.split(",")
@@ -399,10 +391,12 @@ BarWidget {
         var start = parseInt(rangeMatch[1], 10)
         var end = parseInt(rangeMatch[2], 10)
         if (start > end) { var t = start; start = end; end = t }
+        start = Math.max(start, 1)
+        end = Math.min(end, root.maxWorkspaceId)
         for (var n = start; n <= end; n++) ids.push(n)
       } else {
         var num = parseInt(part, 10)
-        if (isFinite(num)) ids.push(num)
+        if (isFinite(num) && num >= 1 && num <= root.maxWorkspaceId) ids.push(num)
       }
     }
     return ids
@@ -647,6 +641,54 @@ BarWidget {
     id: hyprMonitorsFile
     path: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
     printErrors: false
+    // Keep the cached text in step with the file: Save writes the whole file
+    // back, so a stale snapshot would silently undo outside edits.
+    blockLoading: true
+    watchChanges: true
+    onFileChanged: reload()
+  }
+
+  // ----------------------------------------------------------- bounded paste
+  //
+  // Qt's own paste pulls the *entire* clipboard from the Wayland selection
+  // owner before a field's maximumLength is applied, so a hostile owner
+  // streaming endless data could stall the shared shell. Paste in these
+  // fields goes through wl-paste piped into `head -c` instead: head closes
+  // the pipe after pasteMaxBytes (wl-paste dies on SIGPIPE, ending the
+  // transfer) and `timeout` caps a selection owner that never answers.
+  readonly property int pasteMaxBytes: 64
+  property var pasteTarget: null
+  property bool pastePrimary: false
+
+  function boundedPaste(field, primary) {
+    if (pasteProcess.running) return
+    root.pasteTarget = field
+    root.pastePrimary = primary
+    pasteProcess.running = true
+  }
+
+  // Wire a TextField's paste shortcuts (Ctrl+V, Shift+Insert) to boundedPaste.
+  function isPasteKey(event) {
+    return event.matches(StandardKey.Paste)
+      || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))
+  }
+
+  Process {
+    id: pasteProcess
+    command: ["sh", "-c", "timeout 2 wl-paste --no-newline" + (root.pastePrimary ? " --primary" : "")
+      + " 2>/dev/null | head -c " + root.pasteMaxBytes]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var field = root.pasteTarget
+        root.pasteTarget = null
+        if (!field) return
+        var clean = text.replace(/[\r\n\t]+/g, "")
+        if (clean === "") return
+        if (field.selectionStart !== field.selectionEnd) field.remove(field.selectionStart, field.selectionEnd)
+        field.insert(field.cursorPosition, clean)
+        field.textEdited()
+      }
+    }
   }
 
   Process {
@@ -775,6 +817,10 @@ BarWidget {
   }
 
   function syncHyprland(scheme, groupsList) {
+    // Re-read right before writing, even with the watcher, so only the
+    // marked block is ever replaced and everything else is the file as it is
+    // on disk now.
+    hyprMonitorsFile.reload()
     var raw = hyprMonitorsFile.text()
     var block = root.hyprBlock(scheme, groupsList)
     var beginIdx = raw.indexOf(root.hyprPinsBeginMarker)
@@ -870,6 +916,14 @@ BarWidget {
       maximumLength: 7
       text: root.isHexColor(choice.current) ? choice.current : ""
       onTextEdited: if (root.isHexColor(text)) choice.picked(text)
+      Keys.onPressed: function(event) {
+        if (root.isPasteKey(event)) { root.boundedPaste(hexField, false); event.accepted = true }
+      }
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.MiddleButton
+        onClicked: root.boundedPaste(hexField, true)
+      }
 
       Rectangle {
         visible: root.isHexColor(choice.current)
@@ -1185,10 +1239,19 @@ BarWidget {
                   id: idsField
                   anchors.fill: parent
                   placeholderText: "1-5 or *"
+                  maximumLength: root.idsFieldMaxLength
                   text: row.idsText
                   onTextEdited: {
                     editGroupsModel.setProperty(row.index, "idsText", text)
                     root.bumpEditGroupsVersion()
+                  }
+                  Keys.onPressed: function(event) {
+                    if (root.isPasteKey(event)) { root.boundedPaste(idsField, false); event.accepted = true }
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.MiddleButton
+                    onClicked: root.boundedPaste(idsField, true)
                   }
                 }
 
