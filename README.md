@@ -134,3 +134,6 @@ Everything the popup writes lives on this widget's `shell.json` layout entry
 Requires Omarchy 3.4+ (Lua Hyprland config, `o.rebind`, `o.workspaces`). Pasting into the
 settings fields uses `wl-paste` (part of `wl-clipboard`, already on Omarchy), reading at most
 64 bytes. Workspace ids accepted in the fields are 1-100.
+The two fields edit at the end of the text only: type, Backspace, Ctrl+Backspace or Ctrl+U to
+clear, Ctrl+V, Shift+Insert or middle click to paste. A monitor name with characters other than
+letters, digits, `_ . : -` is never written to `monitors.lua`.

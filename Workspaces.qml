@@ -614,6 +614,15 @@ BarWidget {
     return names
   }
 
+  readonly property bool hasUnsafeMonitorNames: {
+    root.editGroupsVersion // dependency only
+    for (var i = 0; i < editGroupsModel.count; i++) {
+      var monitor = editGroupsModel.get(i).monitor
+      if (monitor && !root.isSafeMonitorName(monitor)) return true
+    }
+    return false
+  }
+
   // ---------------------------------------------------------- Hyprland sync
   //
   // What the bar shows is only half of a scheme; the other half is Hyprland:
@@ -650,10 +659,11 @@ BarWidget {
 
   // ----------------------------------------------------------- bounded paste
   //
-  // Qt's own paste pulls the *entire* clipboard from the Wayland selection
-  // owner before a field's maximumLength is applied, so a hostile owner
-  // streaming endless data could stall the shared shell. Paste in these
-  // fields goes through wl-paste piped into `head -c` instead: head closes
+  // The popup's fields are SafeField (below), never a Qt TextField/TextInput:
+  // a writable one reads the *entire* clipboard from the Wayland selection
+  // owner on its own, just to decide whether pasting is possible, so a hostile
+  // owner streaming endless data could stall the shared shell (QTBUG-149610).
+  // Paste goes through wl-paste piped into `head -c` instead: head closes
   // the pipe after pasteMaxBytes (wl-paste dies on SIGPIPE, ending the
   // transfer) and `timeout` caps a selection owner that never answers.
   readonly property int pasteMaxBytes: 64
@@ -667,12 +677,6 @@ BarWidget {
     pasteProcess.running = true
   }
 
-  // Wire a TextField's paste shortcuts (Ctrl+V, Shift+Insert) to boundedPaste.
-  function isPasteKey(event) {
-    return event.matches(StandardKey.Paste)
-      || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))
-  }
-
   Process {
     id: pasteProcess
     command: ["sh", "-c", "timeout 2 wl-paste --no-newline" + (root.pastePrimary ? " --primary" : "")
@@ -684,9 +688,7 @@ BarWidget {
         if (!field) return
         var clean = text.replace(/[\r\n\t]+/g, "")
         if (clean === "") return
-        if (field.selectionStart !== field.selectionEnd) field.remove(field.selectionStart, field.selectionEnd)
-        field.insert(field.cursorPosition, clean)
-        field.textEdited()
+        field.insertText(clean)
       }
     }
   }
@@ -727,13 +729,20 @@ BarWidget {
     return result
   }
 
+  // Monitor names come from shell.json and end up inside Lua string literals
+  // in monitors.lua, which Hyprland executes. Only names made of characters
+  // real output names use are written; anything else is left out.
+  function isSafeMonitorName(name) {
+    return /^[A-Za-z0-9_.:-]+$/.test(String(name))
+  }
+
   // The Lua that makes Hyprland behave the classic way. `homes` is the
   // monitor -> pinned workspace ids table the stray-workspace fold uses.
   function classicLua(groupsList) {
     var homes = []
     for (var i = 0; i < groupsList.length; i++) {
       var g = groupsList[i]
-      if (!g.monitor) continue
+      if (!root.isSafeMonitorName(g.monitor)) continue
       homes.push('  ["' + g.monitor + '"] = { ' + root.resolveIdsAgainst(groupsList, g).join(", ") + ' },')
     }
 
@@ -800,7 +809,7 @@ BarWidget {
     if (scheme === "classic") {
       for (var i = 0; i < groupsList.length; i++) {
         var g = groupsList[i]
-        if (!g.monitor) continue
+        if (!root.isSafeMonitorName(g.monitor)) continue
         var ids = root.resolveIdsAgainst(groupsList, g)
         for (var j = 0; j < ids.length; j++) {
           lines.push('hl.workspace_rule({ workspace = "' + ids[j] + '", monitor = "' + g.monitor + '" })')
@@ -857,6 +866,98 @@ BarWidget {
 
   readonly property color popupForeground: root.bar ? root.bar.barForeground : Color.foreground
 
+  // A one-line field for short values, drawn like the shell's TextField but
+  // with no Qt text input behind it (see "bounded paste" above). Editing is at
+  // the end of the text: type, Backspace, Ctrl+Backspace or Ctrl+U to clear,
+  // Ctrl+V / Shift+Insert / middle click to paste.
+  component SafeField: BorderSurface {
+    id: safeField
+    property string value: ""
+    property string text: ""
+    property string placeholderText: ""
+    property int maximumLength: 64
+    property real rightInset: 0
+    signal edited()
+
+    onValueChanged: text = value
+    Component.onCompleted: text = value
+
+    function setText(next) {
+      var clipped = String(next).slice(0, safeField.maximumLength)
+      if (clipped === safeField.text) return
+      safeField.text = clipped
+      safeField.edited()
+    }
+    function insertText(added) { safeField.setText(safeField.text + String(added).replace(/[\x00-\x1f\x7f]/g, "")) }
+
+    activeFocusOnTab: true
+    implicitHeight: Style.space(30)
+    radius: Style.cornerRadius
+    color: Style.controlFill(activeFocus, fieldMouse.containsMouse, Color.foreground, Color.accent)
+    borderSpec: Border.controlSpec(activeFocus ? "focus" : (fieldMouse.containsMouse ? "hover-cursor" : "normal"), Color.foreground, Color.accent)
+
+    Keys.onPressed: function(event) {
+      var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
+      if (event.matches(StandardKey.Paste) || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier)))
+        root.boundedPaste(safeField, false)
+      else if (ctrl && (event.key === Qt.Key_Backspace || event.key === Qt.Key_U))
+        safeField.setText("")
+      else if (event.key === Qt.Key_Backspace)
+        safeField.setText(safeField.text.slice(0, -1))
+      else if (!ctrl && event.text.length > 0 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127)
+        safeField.insertText(event.text)
+      else return // Tab, Escape and the rest keep their usual meaning
+      event.accepted = true
+    }
+
+    MouseArea {
+      id: fieldMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.IBeamCursor
+      acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+      onClicked: function(mouse) {
+        safeField.forceActiveFocus()
+        if (mouse.button === Qt.MiddleButton) root.boundedPaste(safeField, true)
+      }
+    }
+
+    Item {
+      anchors.fill: parent
+      anchors.leftMargin: Style.spacing.controlPaddingX
+      anchors.rightMargin: Style.spacing.controlPaddingX + safeField.rightInset
+      clip: true
+
+      Text {
+        id: fieldText
+        // Follows the end of the text once it no longer fits.
+        x: Math.min(0, parent.width - width - caret.width)
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: safeField.text
+        color: Color.foreground
+        font.family: Style.font.family
+        font.pixelSize: Style.font.body
+      }
+      Text {
+        visible: safeField.text === ""
+        anchors.verticalCenter: parent.verticalCenter
+        text: safeField.placeholderText
+        color: Qt.darker(Color.foreground, 1.6)
+        font: fieldText.font
+      }
+      Rectangle {
+        id: caret
+        visible: safeField.activeFocus
+        x: fieldText.x + fieldText.width
+        anchors.verticalCenter: parent.verticalCenter
+        width: 1
+        height: fieldText.height
+        color: Color.foreground
+      }
+    }
+  }
+
   component ColorChoice: Flow {
     id: choice
     property string current: ""
@@ -909,21 +1010,14 @@ BarWidget {
 
     // Any color of your own. Only a complete #rrggbb counts; anything else is
     // ignored until it is one.
-    TextField {
+    SafeField {
       id: hexField
       width: Style.space(84)
       placeholderText: "#rrggbb"
       maximumLength: 7
-      text: root.isHexColor(choice.current) ? choice.current : ""
-      onTextEdited: if (root.isHexColor(text)) choice.picked(text)
-      Keys.onPressed: function(event) {
-        if (root.isPasteKey(event)) { root.boundedPaste(hexField, false); event.accepted = true }
-      }
-      MouseArea {
-        anchors.fill: parent
-        acceptedButtons: Qt.MiddleButton
-        onClicked: root.boundedPaste(hexField, true)
-      }
+      rightInset: root.isHexColor(choice.current) ? Style.space(14) : 0
+      value: root.isHexColor(choice.current) ? choice.current : ""
+      onEdited: if (root.isHexColor(text)) choice.picked(text)
 
       Rectangle {
         visible: root.isHexColor(choice.current)
@@ -1039,7 +1133,7 @@ BarWidget {
     // PopupCard's underlying PopupWindow does not request real keyboard
     // focus by default (it's normally used for hover/info cards with no
     // text entry, e.g. the tray's manage list). Without this, clicking a
-    // TextField inside looked focused but never actually received key
+    // text field inside looked focused but never actually received key
     // events from the compositor — only pointer-driven text operations
     // (selection drag, the right-click Cut/Copy/Paste menu) worked, since
     // those don't require Wayland keyboard focus. `focusable` is a
@@ -1235,23 +1329,15 @@ BarWidget {
                 width: Style.space(100)
                 height: idsField.height
 
-                TextField {
+                SafeField {
                   id: idsField
-                  anchors.fill: parent
+                  width: parent.width
                   placeholderText: "1-5 or *"
                   maximumLength: root.idsFieldMaxLength
-                  text: row.idsText
-                  onTextEdited: {
+                  value: row.idsText
+                  onEdited: {
                     editGroupsModel.setProperty(row.index, "idsText", text)
                     root.bumpEditGroupsVersion()
-                  }
-                  Keys.onPressed: function(event) {
-                    if (root.isPasteKey(event)) { root.boundedPaste(idsField, false); event.accepted = true }
-                  }
-                  MouseArea {
-                    anchors.fill: parent
-                    acceptedButtons: Qt.MiddleButton
-                    onClicked: root.boundedPaste(idsField, true)
                   }
                 }
 
@@ -1309,6 +1395,16 @@ BarWidget {
             : "\"" + root.disconnectedMonitors.join("\", \"") + "\" aren't")
             + " currently connected (see the  marks above). Their config is kept —"
             + " only worth fixing if that's not a temporarily unplugged monitor."
+        }
+
+        Text {
+          visible: root.editScheme === "classic" && root.hasUnsafeMonitorNames
+          width: parent.width
+          wrapMode: Text.WordWrap
+          color: Color.urgent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+          text: "A monitor name has characters that aren't allowed, so that row won't be written to monitors.lua. Pick a monitor from its list."
         }
 
         Button {
