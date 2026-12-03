@@ -137,3 +137,6 @@ settings fields uses `wl-paste` (part of `wl-clipboard`, already on Omarchy), re
 The two fields edit at the end of the text only: type, Backspace, Ctrl+Backspace or Ctrl+U to
 clear, Ctrl+V, Shift+Insert or middle click to paste. A monitor name with characters other than
 letters, digits, `_ . : -` is never written to `monitors.lua`.
+
+Save re-reads `monitors.lua` first. If the file can't be read or written, has only one of the
+block's marker lines, or changes while saving, nothing is saved and the popup says why.

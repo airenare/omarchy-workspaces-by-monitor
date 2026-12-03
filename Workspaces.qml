@@ -413,7 +413,10 @@ BarWidget {
     return ""
   }
 
+  property string saveError: ""
+
   function openSettings() {
+    root.saveError = ""
     editGroupsModel.clear()
     for (var i = 0; i < root.groups.length; i++) {
       var g = root.groups[i]
@@ -514,8 +517,12 @@ BarWidget {
     // scheme (it just isn't shown), so switching back restores it.
     var settings = { scheme: root.editScheme, groups: groupsOut, monitorColors: colorsOut }
     if (root.editFrameColor) settings.frameColor = root.editFrameColor
+
+    // monitors.lua first: if it can't be saved, the popup stays open with the
+    // reason and the bar's settings are left as they were.
+    root.saveError = root.syncHyprland(root.editScheme, groupsOut)
+    if (root.saveError) return
     root.bar.shell.updateEntryInline(root.settingsId, settings)
-    root.syncHyprland(root.editScheme, groupsOut)
     root.closeSettings()
   }
 
@@ -647,15 +654,28 @@ BarWidget {
   readonly property string hyprPinsBeginMarker: "-- air.workspaces: BEGIN auto-generated workspace pins"
   readonly property string hyprPinsEndMarker: "-- air.workspaces: END auto-generated workspace pins"
 
+  // Reads and writes block, so each one has succeeded or failed by the time
+  // the call returns and nothing is ever built from a cached copy.
+  // (`loaded` stays true after some failed reads, hence the flags.)
+  property bool hyprReadFailed: false
+  property bool hyprWriteFailed: false
+
   FileView {
     id: hyprMonitorsFile
     path: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
     printErrors: false
-    // Keep the cached text in step with the file: Save writes the whole file
-    // back, so a stale snapshot would silently undo outside edits.
-    blockLoading: true
-    watchChanges: true
-    onFileChanged: reload()
+    blockAllReads: true
+    blockWrites: true
+    onLoadFailed: root.hyprReadFailed = true
+    onSaveFailed: root.hyprWriteFailed = true
+  }
+
+  // The file as it is on disk now, or null if it can't be read.
+  function readHyprMonitors() {
+    root.hyprReadFailed = false
+    hyprMonitorsFile.reload()
+    var text = hyprMonitorsFile.text()
+    return root.hyprReadFailed ? null : text
   }
 
   // ----------------------------------------------------------- bounded paste
@@ -692,20 +712,6 @@ BarWidget {
         field.insertText(clean)
       }
     }
-  }
-
-  Process {
-    id: hyprReloadProcess
-    command: ["hyprctl", "reload"]
-  }
-
-  // FileView.setText writes asynchronously; reloading in the same tick can
-  // make Hyprland read monitors.lua before the new block is on disk, leaving
-  // the previous scheme in force. Give the write a moment to land.
-  Timer {
-    id: hyprReloadTimer
-    interval: 500
-    onTriggered: hyprReloadProcess.running = true
   }
 
   // Resolves one group's workspace ids against a specific groups list (not
@@ -826,26 +832,37 @@ BarWidget {
     return lines.join("\n")
   }
 
+  // Replaces the managed block and reloads Hyprland. Returns "" on success,
+  // otherwise why nothing was saved.
   function syncHyprland(scheme, groupsList) {
-    // Re-read right before writing, even with the watcher, so only the
-    // marked block is ever replaced and everything else is the file as it is
-    // on disk now.
-    hyprMonitorsFile.reload()
-    var raw = hyprMonitorsFile.text()
+    var raw = root.readHyprMonitors()
+    if (raw === null) return "Couldn't read monitors.lua, so nothing was saved."
+
     var block = root.hyprBlock(scheme, groupsList)
     var beginIdx = raw.indexOf(root.hyprPinsBeginMarker)
-    var endIdx = beginIdx === -1 ? -1 : raw.indexOf(root.hyprPinsEndMarker, beginIdx)
+    var endIdx = raw.indexOf(root.hyprPinsEndMarker, Math.max(beginIdx, 0))
+    // With only one marker there's no telling what belongs to the block.
+    if ((beginIdx === -1) !== (endIdx === -1))
+      return "monitors.lua has only one of the air.workspaces BEGIN/END marker lines. Fix or remove it, then save again."
 
     var next
-    if (beginIdx === -1 || endIdx === -1) {
+    if (beginIdx === -1) {
       next = raw + (raw === "" || raw.slice(-1) === "\n" ? "" : "\n") + "\n" + block + "\n"
     } else {
       next = raw.slice(0, beginIdx) + block + raw.slice(endIdx + root.hyprPinsEndMarker.length)
     }
 
-    if (next === raw) return
+    if (next === raw) return ""
+    // Last look before replacing the file. There's no lock to take, so this
+    // narrows the window for a competing edit rather than closing it.
+    if (root.readHyprMonitors() !== raw) return "monitors.lua changed while saving. Save again."
+
+    root.hyprWriteFailed = false
     hyprMonitorsFile.setText(next)
-    hyprReloadTimer.restart()
+    if (root.hyprWriteFailed) return "Couldn't write monitors.lua, so nothing was saved."
+
+    Quickshell.execDetached(["hyprctl", "reload"])
+    return ""
   }
 
   // ------------------------------------------------------------ color choice
@@ -1486,29 +1503,45 @@ BarWidget {
 
     // Pinned below the scrolling area so Save is always in reach, however
     // many monitors the form lists.
-    Row {
+    Column {
       id: footer
       anchors.left: parent.left
+      anchors.right: parent.right
       anchors.bottom: parent.bottom
       spacing: Style.space(8)
 
-      Button {
-        text: "Save"
-        iconText: "\uf0c7"
-        foreground: root.popupForeground
-        horizontalPadding: 8
-        verticalPadding: 4
-        opacity: root.saveBlocked ? 0.4 : 1.0
-        tooltipText: root.saveBlocked ? "Resolve duplicate workspace assignments first" : ""
-        onClicked: root.saveSettings()
+      Text {
+        visible: root.saveError !== ""
+        width: parent.width
+        wrapMode: Text.WordWrap
+        textFormat: Text.PlainText
+        text: root.saveError
+        color: Commons.Color.urgent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
       }
 
-      Button {
-        text: "Cancel"
-        foreground: root.popupForeground
-        horizontalPadding: 8
-        verticalPadding: 4
-        onClicked: root.closeSettings()
+      Row {
+        spacing: Style.space(8)
+
+        Button {
+          text: "Save"
+          iconText: "\uf0c7"
+          foreground: root.popupForeground
+          horizontalPadding: 8
+          verticalPadding: 4
+          opacity: root.saveBlocked ? 0.4 : 1.0
+          tooltipText: root.saveBlocked ? "Resolve duplicate workspace assignments first" : ""
+          onClicked: root.saveSettings()
+        }
+
+        Button {
+          text: "Cancel"
+          foreground: root.popupForeground
+          horizontalPadding: 8
+          verticalPadding: 4
+          onClicked: root.closeSettings()
+        }
       }
     }
   }
