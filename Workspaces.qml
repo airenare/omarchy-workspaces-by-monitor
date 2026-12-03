@@ -5,6 +5,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Hyprland
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -306,12 +307,12 @@ BarWidget {
 
   // Resolves a color choice to an actual color: a "#rrggbb" value as is, a
   // palette key from colors.toml if the theme defines it, else a rotating
-  // default by `index`, else Color.urgent/Color.accent.
+  // default by `index`, else Commons.Color.urgent/Commons.Color.accent.
   function colorForKeyOrIndex(key, index) {
     if (root.isHexColor(key)) return String(key)
     var count = root.defaultColorKeys.length
     var k = key || root.defaultColorKeys[((index % count) + count) % count]
-    return root.palette[k] || (index === 0 ? Color.urgent : Color.accent)
+    return root.palette[k] || (index === 0 ? Commons.Color.urgent : Commons.Color.accent)
   }
 
   function colorForGroupIndex(index) {
@@ -864,7 +865,7 @@ BarWidget {
     return opts
   }
 
-  readonly property color popupForeground: root.bar ? root.bar.barForeground : Color.foreground
+  readonly property color popupForeground: root.bar ? root.bar.barForeground : Commons.Color.foreground
 
   // A one-line field for short values, drawn like the shell's TextField but
   // with no Qt text input behind it (see "bounded paste" above). Editing is at
@@ -893,8 +894,8 @@ BarWidget {
     activeFocusOnTab: true
     implicitHeight: Style.space(30)
     radius: Style.cornerRadius
-    color: Style.controlFill(activeFocus, fieldMouse.containsMouse, Color.foreground, Color.accent)
-    borderSpec: Border.controlSpec(activeFocus ? "focus" : (fieldMouse.containsMouse ? "hover-cursor" : "normal"), Color.foreground, Color.accent)
+    color: Style.controlFill(activeFocus, fieldMouse.containsMouse, Commons.Color.foreground, Commons.Color.accent)
+    borderSpec: Border.controlSpec(activeFocus ? "focus" : (fieldMouse.containsMouse ? "hover-cursor" : "normal"), Commons.Color.foreground, Commons.Color.accent)
 
     Keys.onPressed: function(event) {
       var ctrl = (event.modifiers & Qt.ControlModifier) !== 0
@@ -935,7 +936,7 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: safeField.text
-        color: Color.foreground
+        color: Commons.Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.body
       }
@@ -943,7 +944,7 @@ BarWidget {
         visible: safeField.text === ""
         anchors.verticalCenter: parent.verticalCenter
         text: safeField.placeholderText
-        color: Qt.darker(Color.foreground, 1.6)
+        color: Qt.darker(Commons.Color.foreground, 1.6)
         font: fieldText.font
       }
       Rectangle {
@@ -953,7 +954,7 @@ BarWidget {
         anchors.verticalCenter: parent.verticalCenter
         width: 1
         height: fieldText.height
-        color: Color.foreground
+        color: Commons.Color.foreground
       }
     }
   }
@@ -974,7 +975,7 @@ BarWidget {
         required property var modelData
         readonly property bool isAuto: modelData.value === ""
         readonly property bool selected: choice.current === modelData.value
-        readonly property color swatchColor: isAuto ? "transparent" : (root.palette[modelData.value] || Color.muted)
+        readonly property color swatchColor: isAuto ? "transparent" : (root.palette[modelData.value] || Commons.Color.muted)
 
         width: Style.space(24)
         height: Style.space(24)
@@ -1311,7 +1312,7 @@ BarWidget {
                 text: ""
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
-                color: Color.urgent
+                color: Commons.Color.urgent
 
                 MouseArea {
                   id: disconnectedWarningMouse
@@ -1349,7 +1350,7 @@ BarWidget {
                   color: "transparent"
                   radius: Style.cornerRadius
                   border.width: 2
-                  border.color: Color.urgent
+                  border.color: Commons.Color.urgent
                 }
               }
 
@@ -1373,7 +1374,7 @@ BarWidget {
           visible: root.editScheme === "classic" && root.hasDuplicateWorkspaces
           width: parent.width
           wrapMode: Text.WordWrap
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: (root.duplicateWorkspaceIds.length === 1
@@ -1387,7 +1388,7 @@ BarWidget {
           visible: root.editScheme === "classic" && root.disconnectedMonitors.length > 0
           width: parent.width
           wrapMode: Text.WordWrap
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: (root.disconnectedMonitors.length === 1
@@ -1401,7 +1402,7 @@ BarWidget {
           visible: root.editScheme === "classic" && root.hasUnsafeMonitorNames
           width: parent.width
           wrapMode: Text.WordWrap
-          color: Color.urgent
+          color: Commons.Color.urgent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
           text: "A monitor name has characters that aren't allowed, so that row won't be written to monitors.lua. Pick a monitor from its list."
