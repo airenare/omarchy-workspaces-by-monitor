@@ -198,6 +198,40 @@ BarWidget {
   function blockOf(id) { return Math.floor((id - 1) / root.slots) }
   function slotOf(id) { return (id - 1) % root.slots + 1 }
 
+  // A watched file, read through `head` so that no more than maxFileBytes of it
+  // ever reaches the shell (the FileView only watches; it never loads).
+  readonly property int maxFileBytes: 65536
+
+  component BoundedFile: Scope {
+    id: bounded
+    required property string path
+    property bool again: false
+    signal read(string text)
+
+    function refresh() {
+      if (reader.running) bounded.again = true
+      else reader.running = true
+    }
+    Component.onCompleted: refresh()
+
+    FileView {
+      path: bounded.path
+      preload: false
+      watchChanges: true
+      printErrors: false
+      onFileChanged: bounded.refresh()
+    }
+    Process {
+      id: reader
+      command: ["timeout", "2", "head", "-c", String(root.maxFileBytes), "--", bounded.path]
+      stdout: StdioCollector { id: collected }
+      onExited: {
+        bounded.read(collected.text)
+        if (bounded.again) { bounded.again = false; Qt.callLater(bounded.refresh) }
+      }
+    }
+  }
+
   // Connector -> block, from the file Omarchy keeps them in.
   property var blocks: ({})
 
@@ -211,13 +245,9 @@ BarWidget {
     root.blocks = next
   }
 
-  FileView {
+  BoundedFile {
     path: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/omarchy/monitor-workspaces"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.readBlocks(text())
-    onLoadFailed: root.readBlocks("")
+    onRead: function(text) { root.readBlocks(text) }
   }
 
   function activeWorkspaceId() {
@@ -306,13 +336,10 @@ BarWidget {
   // instead of being hardcoded to one theme's hex values.
   property var palette: ({})
 
-  FileView {
-    id: themeColorsFile
+  BoundedFile {
     path: Quickshell.env("HOME") + "/.local/state/omarchy/current/theme/colors.toml"
-    watchChanges: true
-    printErrors: false
-    onFileChanged: reload()
-    onLoaded: root.palette = root.parseThemeColors(text())
+    // An unreadable file (mid theme switch) keeps the colors already in use.
+    onRead: function(text) { if (text !== "") root.palette = root.parseThemeColors(text) }
   }
 
   function parseThemeColors(raw) {
@@ -525,7 +552,7 @@ BarWidget {
   }
 
   function saveSettings() {
-    if (!root.bar || !root.bar.shell) return
+    if (!root.bar || !root.bar.shell || root.saving) return
     if (root.editScheme === "classic" && root.hasDuplicateWorkspaces) return
 
     var groupsOut = []
@@ -551,12 +578,86 @@ BarWidget {
     var settings = { scheme: root.editScheme, groups: groupsOut, monitorColors: colorsOut }
     if (root.editFrameColor) settings.frameColor = root.editFrameColor
 
-    // monitors.lua first: if it can't be saved, the popup stays open with the
-    // reason and the bar's settings are left as they were.
-    root.saveError = root.syncHyprland(root.editScheme, groupsOut)
-    if (root.saveError) return
-    root.bar.shell.updateEntryInline(root.settingsId, settings)
-    root.closeSettings()
+    // monitors.lua first: the bar's settings are stored only once Hyprland has
+    // taken the new block (see finishSave).
+    root.saveError = ""
+    root.saving = true
+    root.pendingSave = { scheme: root.editScheme, groups: groupsOut, settings: settings }
+    precheckProcess.running = true
+  }
+
+  // Saving takes three steps: note the errors Hyprland already reports, write
+  // the block, then reload and see whether there are new ones.
+  property bool saving: false
+  property var pendingSave: null
+  property string errorsBefore: ""
+  property var written: null // { previous, next } while a write awaits reload
+
+  function writeSave(code, errors) {
+    if (code === 3) return root.finishSave("monitors.lua is missing, not a regular file, or over 1 MB, so nothing was saved.")
+    if (code !== 0) return root.finishSave("Couldn't ask Hyprland for its config errors, so nothing was saved.")
+    root.errorsBefore = errors
+    root.written = null
+    var failure = root.syncHyprland(root.pendingSave.scheme, root.pendingSave.groups)
+    if (failure || !root.written) return root.finishSave(failure)
+    reloadProcess.running = true
+  }
+
+  // The first line Hyprland reports now that it didn't before, or "". Line
+  // numbers are ignored, as replacing the block moves the lines after it.
+  function newConfigError(before, after) {
+    function lines(text) {
+      return String(text).split("\n").map(function(line) { return line.trim().replace(/:\d+:/g, ":") })
+    }
+    var known = lines(before)
+    var now = lines(after)
+    for (var i = 0; i < now.length; i++) if (now[i] !== "" && known.indexOf(now[i]) === -1) return now[i]
+    return ""
+  }
+
+  function checkReload(code, errors) {
+    var problem = code !== 0 ? "Hyprland didn't confirm the reload." : root.newConfigError(root.errorsBefore, errors)
+    root.finishSave(problem ? root.restorePrevious(problem.slice(0, 200)) : "")
+  }
+
+  // Puts back the monitors.lua from before this Save, but only over our own
+  // write: anything saved there since is left as it is.
+  function restorePrevious(problem) {
+    var kept = "Hyprland rejected the new config and monitors.lua couldn't be restored. Check hyprctl configerrors. "
+    if (root.readHyprMonitors() !== root.written.next) return kept + problem
+    hyprMonitorsFile.setText(root.written.previous)
+    if (root.readHyprMonitors() !== root.written.previous) return kept + problem
+    Quickshell.execDetached(["hyprctl", "reload"])
+    return "Not saved: monitors.lua was restored. " + problem
+  }
+
+  function finishSave(failure) {
+    var pending = root.pendingSave
+    root.saving = false
+    root.pendingSave = null
+    root.written = null
+    if (!failure) {
+      root.bar.shell.updateEntryInline(root.settingsId, pending.settings)
+      root.closeSettings()
+      return
+    }
+    if (!root.settingsOpen) root.openSettings()
+    root.saveError = failure
+  }
+
+  Process {
+    id: precheckProcess
+    command: ["sh", "-c", "test -f \"$1\" && test \"$(stat -Lc %s -- \"$1\")\" -le \"$2\" || exit 3; exec timeout 5 hyprctl configerrors",
+      "sh", root.hyprMonitorsPath, String(root.maxMonitorsLuaBytes)]
+    stdout: StdioCollector { id: precheckOutput }
+    onExited: function(code) { root.writeSave(code, precheckOutput.text) }
+  }
+
+  Process {
+    id: reloadProcess
+    command: ["sh", "-c", "timeout 10 hyprctl reload >/dev/null && timeout 5 hyprctl configerrors"]
+    stdout: StdioCollector { id: reloadOutput }
+    onExited: function(code) { root.checkReload(code, reloadOutput.text) }
   }
 
   // ------------------------------------------------ duplicate-id validation
@@ -687,6 +788,9 @@ BarWidget {
   readonly property string hyprPinsBeginMarker: "-- air.workspaces: BEGIN auto-generated workspace pins"
   readonly property string hyprPinsEndMarker: "-- air.workspaces: END auto-generated workspace pins"
 
+  readonly property string hyprMonitorsPath: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
+  readonly property int maxMonitorsLuaBytes: 1048576
+
   // Reads and writes block, so each one has succeeded or failed by the time
   // the call returns and nothing is ever built from a cached copy.
   // (`loaded` stays true after some failed reads, hence the flags.)
@@ -695,7 +799,8 @@ BarWidget {
 
   FileView {
     id: hyprMonitorsFile
-    path: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
+    path: root.hyprMonitorsPath
+    preload: false
     printErrors: false
     blockAllReads: true
     blockWrites: true
@@ -883,8 +988,8 @@ BarWidget {
     return found
   }
 
-  // Replaces the managed block and reloads Hyprland. Returns "" on success,
-  // otherwise why nothing was saved.
+  // Replaces the managed block. Returns "" on success (with `written` set if the
+  // file changed), otherwise why nothing was saved.
   function syncHyprland(scheme, groupsList) {
     var raw = root.readHyprMonitors()
     if (raw === null) return "Couldn't read monitors.lua, so nothing was saved."
@@ -918,7 +1023,7 @@ BarWidget {
     if (root.hyprWriteFailed || root.readHyprMonitors() !== next)
       return "Couldn't write monitors.lua, so nothing was saved."
 
-    Quickshell.execDetached(["hyprctl", "reload"])
+    root.written = { previous: raw, next: next }
     return ""
   }
 
@@ -1589,7 +1694,7 @@ BarWidget {
           foreground: root.popupForeground
           horizontalPadding: 8
           verticalPadding: 4
-          opacity: root.saveBlocked ? 0.4 : 1.0
+          opacity: root.saveBlocked || root.saving ? 0.4 : 1.0
           tooltipText: root.saveBlocked ? "Resolve duplicate workspace assignments first" : ""
           onClicked: root.saveSettings()
         }

@@ -140,4 +140,5 @@ clear, Ctrl+V, Shift+Insert or middle click to paste. A monitor name with charac
 letters, digits, `_ . : -` is never written to `monitors.lua`.
 
 Save re-reads `monitors.lua` first. If the file can't be read or written, has incomplete or
-repeated marker lines, or changes while saving, nothing is saved and the popup says why.
+repeated marker lines, or changes while saving, nothing is saved and the popup says why. If
+Hyprland reports a new config error after reloading, the previous file is put back.
