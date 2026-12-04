@@ -582,25 +582,45 @@ BarWidget {
     // taken the new block (see finishSave).
     root.saveError = ""
     root.saving = true
-    root.pendingSave = { scheme: root.editScheme, groups: groupsOut, settings: settings }
-    precheckProcess.running = true
+    root.pendingSave = { settings: settings, block: root.hyprBlock(root.editScheme, groupsOut) }
+    root.runStep(root.errorsCommand(""), root.startSave)
   }
 
-  // Saving takes three steps: note the errors Hyprland already reports, write
-  // the block, then reload and see whether there are new ones.
+  // Saving is a chain of steps: note the errors Hyprland already reports, read
+  // monitors.lua, swap in the new block, reload, look for new errors, and check
+  // the block is still there. Only then are the bar's settings stored.
   property bool saving: false
   property var pendingSave: null
-  property string errorsBefore: ""
-  property var written: null // { previous, next } while a write awaits reload
 
-  function writeSave(code, errors) {
-    if (code === 3) return root.finishSave("monitors.lua is missing, not a regular file, or over 1 MB, so nothing was saved.")
+  readonly property string changedMessage: "monitors.lua changed while saving, so nothing was saved. Save again."
+
+  function startSave(code, errorsBefore) {
     if (code !== 0) return root.finishSave("Couldn't ask Hyprland for its config errors, so nothing was saved.")
-    root.errorsBefore = errors
-    root.written = null
-    var failure = root.syncHyprland(root.pendingSave.scheme, root.pendingSave.groups)
-    if (failure || !root.written) return root.finishSave(failure)
-    reloadProcess.running = true
+    root.readMonitors(function(raw) {
+      if (raw === null) return root.finishSave("monitors.lua is missing, unreadable, not UTF-8 or over 64 KB, so nothing was saved.")
+      var plan = root.planWrite(raw, root.pendingSave.block)
+      if (plan.error) return root.finishSave(plan.error)
+      if (plan.next === raw) return root.finishSave("")
+      root.writeMonitors(raw, plan.next, function(result) {
+        if (result === 4) return root.finishSave(root.changedMessage)
+        if (result === 6) return root.finishSave("monitors.lua was edited during Save. Compare it with the monitors.lua.air-workspaces.* files next to it.")
+        if (result === 5) return root.finishSave("Couldn't write monitors.lua, so nothing was saved.")
+        if (result !== 0) return root.finishSave("Writing monitors.lua didn't finish. Check the file before saving again.")
+        root.reloadAndCheck(errorsBefore, raw, plan.next)
+      })
+    })
+  }
+
+  function reloadAndCheck(errorsBefore, previous, next) {
+    root.runStep(root.errorsCommand("timeout 10 hyprctl reload > /dev/null && "), function(code, errorsAfter) {
+      var problem = code !== 0 ? "Hyprland didn't confirm the reload." : root.newConfigError(errorsBefore, errorsAfter)
+      if (problem) return root.restorePrevious(previous, next, problem.slice(0, 200))
+      // Something else may have saved the file while Hyprland was reloading.
+      root.readMonitors(function(now) {
+        var intact = now !== null && root.currentBlock(now) === root.pendingSave.block
+        root.finishSave(intact ? "" : "monitors.lua changed during the reload, so the bar settings weren't stored. Save again.")
+      })
+    })
   }
 
   // The first line Hyprland reports now that it didn't before, or "". Line
@@ -615,27 +635,21 @@ BarWidget {
     return ""
   }
 
-  function checkReload(code, errors) {
-    var problem = code !== 0 ? "Hyprland didn't confirm the reload." : root.newConfigError(root.errorsBefore, errors)
-    root.finishSave(problem ? root.restorePrevious(problem.slice(0, 200)) : "")
-  }
-
   // Puts back the monitors.lua from before this Save, but only over our own
   // write: anything saved there since is left as it is.
-  function restorePrevious(problem) {
-    var kept = "Hyprland rejected the new config and monitors.lua couldn't be restored. Check hyprctl configerrors. "
-    if (root.readHyprMonitors() !== root.written.next) return kept + problem
-    hyprMonitorsFile.setText(root.written.previous)
-    if (root.readHyprMonitors() !== root.written.previous) return kept + problem
-    Quickshell.execDetached(["hyprctl", "reload"])
-    return "Not saved: monitors.lua was restored. " + problem
+  function restorePrevious(previous, next, problem) {
+    root.writeMonitors(next, previous, function(result) {
+      if (result !== 0)
+        return root.finishSave("Hyprland rejected the new config and monitors.lua couldn't be restored. Check hyprctl configerrors. " + problem)
+      Quickshell.execDetached(["hyprctl", "reload"])
+      root.finishSave("Not saved: monitors.lua was restored. " + problem)
+    })
   }
 
   function finishSave(failure) {
     var pending = root.pendingSave
     root.saving = false
     root.pendingSave = null
-    root.written = null
     if (!failure) {
       root.bar.shell.updateEntryInline(root.settingsId, pending.settings)
       root.closeSettings()
@@ -643,21 +657,6 @@ BarWidget {
     }
     if (!root.settingsOpen) root.openSettings()
     root.saveError = failure
-  }
-
-  Process {
-    id: precheckProcess
-    command: ["sh", "-c", "test -f \"$1\" && test \"$(stat -Lc %s -- \"$1\")\" -le \"$2\" || exit 3; exec timeout 5 hyprctl configerrors",
-      "sh", root.hyprMonitorsPath, String(root.maxMonitorsLuaBytes)]
-    stdout: StdioCollector { id: precheckOutput }
-    onExited: function(code) { root.writeSave(code, precheckOutput.text) }
-  }
-
-  Process {
-    id: reloadProcess
-    command: ["sh", "-c", "timeout 10 hyprctl reload >/dev/null && timeout 5 hyprctl configerrors"]
-    stdout: StdioCollector { id: reloadOutput }
-    onExited: function(code) { root.checkReload(code, reloadOutput.text) }
   }
 
   // ------------------------------------------------ duplicate-id validation
@@ -789,31 +788,85 @@ BarWidget {
   readonly property string hyprPinsEndMarker: "-- air.workspaces: END auto-generated workspace pins"
 
   readonly property string hyprMonitorsPath: Quickshell.env("HOME") + "/.config/hypr/monitors.lua"
-  readonly property int maxMonitorsLuaBytes: 1048576
+  // Far more than a monitors.lua needs, and small enough that both versions
+  // fit in a helper's arguments.
+  readonly property int maxMonitorsLuaBytes: 65536
 
-  // Reads and writes block, so each one has succeeded or failed by the time
-  // the call returns and nothing is ever built from a cached copy.
-  // (`loaded` stays true after some failed reads, hence the flags.)
-  property bool hyprReadFailed: false
-  property bool hyprWriteFailed: false
+  // monitors.lua is only touched by the two helpers below, run as separate
+  // processes with a timeout, so no file can stall the shared shell.
+  //
+  // read: prints the file. The limit applies to the bytes actually read, so a
+  // file that grows meanwhile can't get past it. Exits 3 if it isn't a
+  // readable regular UTF-8 file within the limit.
+  readonly property string readScript: [
+    '[ -f "$1" ] || exit 3',
+    'copy=$(mktemp) || exit 3',
+    'trap \'rm -f -- "$copy"\' EXIT',
+    'head -c "$(($2 + 1))" -- "$1" > "$copy" || exit 3',
+    '[ "$(wc -c < "$copy")" -le "$2" ] || exit 3',
+    'iconv -f UTF-8 -t UTF-8 "$copy" > /dev/null 2>&1 || exit 3',
+    'cat -- "$copy"'
+  ].join("\n")
 
-  FileView {
-    id: hyprMonitorsFile
-    path: root.hyprMonitorsPath
-    preload: false
-    printErrors: false
-    blockAllReads: true
-    blockWrites: true
-    onLoadFailed: root.hyprReadFailed = true
-    onSaveFailed: root.hyprWriteFailed = true
+  // write FILE EXPECTED NEW: swaps the new content in atomically, then checks
+  // what it displaced, so an edit made at any point before the swap is seen
+  // and swapped back. Symlinks and permissions are kept, and the replaced
+  // version stays in FILE.air-workspaces.bak. Exits 0 when NEW is in place, 4
+  // when FILE no longer held EXPECTED, 6 when edits collided (the other copy
+  // is left next to FILE), 5 when it couldn't write.
+  readonly property string writeScript: [
+    'target=$(readlink -f -- "$1") && [ -f "$target" ] && [ -w "$target" ] || exit 5',
+    'spare=$(mktemp "$target.air-workspaces.XXXXXX") || exit 5',
+    'trap \'rm -f -- "$spare"\' EXIT',
+    'chmod --reference="$target" -- "$spare" && printf %s "$3" > "$spare" || exit 5',
+    'mv --exchange -T -- "$spare" "$target" || exit 5',
+    '# From here on the spare holds what was in the file: never just delete it.',
+    'trap - EXIT',
+    'if [ -f "$spare" ] && printf %s "$2" | cmp -s - "$spare"; then',
+    '  mv -f -T -- "$spare" "$target.air-workspaces.bak"',
+    '  printf %s "$3" | cmp -s - "$target" || exit 6',
+    '  exit 0',
+    'fi',
+    'mv --exchange -T -- "$spare" "$target" || exit 6',
+    'printf %s "$3" | cmp -s - "$spare" || exit 6',
+    'rm -f -- "$spare"',
+    'exit 4'
+  ].join("\n")
+
+  // One helper at a time; `done` gets its exit code and output.
+  property var stepDone: null
+
+  function runStep(command, done) {
+    root.stepDone = done
+    stepProcess.command = command
+    stepProcess.running = true
   }
 
-  // The file as it is on disk now, or null if it can't be read.
-  function readHyprMonitors() {
-    root.hyprReadFailed = false
-    hyprMonitorsFile.reload()
-    var text = hyprMonitorsFile.text()
-    return root.hyprReadFailed ? null : text
+  Process {
+    id: stepProcess
+    stdout: StdioCollector { id: stepOutput }
+    onExited: function(code) {
+      var done = root.stepDone
+      var output = stepOutput.text
+      root.stepDone = null
+      // The next step reuses this process, so let it finish exiting first.
+      Qt.callLater(function() { if (done) done(code, output) })
+    }
+  }
+
+  // `done` gets the file's text, or null if it couldn't be read.
+  function readMonitors(done) {
+    root.runStep(["timeout", "5", "sh", "-c", root.readScript, "sh", root.hyprMonitorsPath, String(root.maxMonitorsLuaBytes)],
+      function(code, output) { done(code === 0 ? output : null) })
+  }
+
+  function writeMonitors(expected, next, done) {
+    root.runStep(["timeout", "5", "sh", "-c", root.writeScript, "sh", root.hyprMonitorsPath, expected, next], done)
+  }
+
+  // hyprctl's error list, capped like every other read.
+  function errorsCommand(first) {
+    return ["bash", "-o", "pipefail", "-c", first + "timeout 5 hyprctl configerrors | head -c " + root.maxFileBytes]
   }
 
   // ----------------------------------------------------------- bounded paste
@@ -988,43 +1041,30 @@ BarWidget {
     return found
   }
 
-  // Replaces the managed block. Returns "" on success (with `written` set if the
-  // file changed), otherwise why nothing was saved.
-  function syncHyprland(scheme, groupsList) {
-    var raw = root.readHyprMonitors()
-    if (raw === null) return "Couldn't read monitors.lua, so nothing was saved."
+  // Start and end of the one managed block: null if there is none, undefined
+  // if the marker lines are incomplete or repeated.
+  function blockSpan(text) {
+    var begins = root.markerLines(text, root.hyprPinsBeginMarker)
+    var ends = root.markerLines(text, root.hyprPinsEndMarker)
+    if (begins.length === 0 && ends.length === 0) return null
+    if (begins.length !== 1 || ends.length !== 1 || ends[0] < begins[0]) return undefined
+    return { begin: begins[0], end: ends[0] + root.hyprPinsEndMarker.length }
+  }
 
-    var block = root.hyprBlock(scheme, groupsList)
-    var begins = root.markerLines(raw, root.hyprPinsBeginMarker)
-    var ends = root.markerLines(raw, root.hyprPinsEndMarker)
-    // Replace only what is unambiguously the block: no markers at all, or one
-    // BEGIN line followed by one END line.
-    if (begins.length !== ends.length || begins.length > 1 || (begins.length === 1 && ends[0] < begins[0]))
-      return "The air.workspaces BEGIN/END marker lines in monitors.lua are incomplete or repeated. Fix or remove them, then save again."
-    var beginIdx = begins.length ? begins[0] : -1
-    var endIdx = ends.length ? ends[0] : -1
+  function currentBlock(text) {
+    var span = root.blockSpan(text)
+    return span ? text.slice(span.begin, span.end) : ""
+  }
 
-    var next
-    if (beginIdx === -1) {
-      next = raw + (raw === "" || raw.slice(-1) === "\n" ? "" : "\n") + "\n" + block + "\n"
-    } else {
-      next = raw.slice(0, beginIdx) + block + raw.slice(endIdx + root.hyprPinsEndMarker.length)
-    }
-
-    if (next === raw) return ""
-    // Last look before replacing the file. There's no lock to take, so this
-    // narrows the window for a competing edit rather than closing it.
-    if (root.readHyprMonitors() !== raw) return "monitors.lua changed while saving. Save again."
-
-    root.hyprWriteFailed = false
-    hyprMonitorsFile.setText(next)
-    // Quickshell can report success although replacing the file failed, so
-    // only what is on disk counts.
-    if (root.hyprWriteFailed || root.readHyprMonitors() !== next)
-      return "Couldn't write monitors.lua, so nothing was saved."
-
-    root.written = { previous: raw, next: next }
-    return ""
+  // The file with `block` in place: { next } or { error }.
+  function planWrite(raw, block) {
+    var span = root.blockSpan(raw)
+    if (span === undefined)
+      return { error: "The air.workspaces BEGIN/END marker lines in monitors.lua are incomplete or repeated. Fix or remove them, then save again." }
+    var next = span
+      ? raw.slice(0, span.begin) + block + raw.slice(span.end)
+      : raw + (raw === "" || raw.slice(-1) === "\n" ? "" : "\n") + "\n" + block + "\n"
+    return { next: next }
   }
 
   // ------------------------------------------------------------ color choice

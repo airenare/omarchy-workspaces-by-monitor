@@ -139,6 +139,9 @@ The two fields edit at the end of the text only: type, Backspace, Ctrl+Backspace
 clear, Ctrl+V, Shift+Insert or middle click to paste. A monitor name with characters other than
 letters, digits, `_ . : -` is never written to `monitors.lua`.
 
-Save re-reads `monitors.lua` first. If the file can't be read or written, has incomplete or
-repeated marker lines, or changes while saving, nothing is saved and the popup says why. If
-Hyprland reports a new config error after reloading, the previous file is put back.
+Save never edits `monitors.lua` in place: it swaps the new version in atomically, checks that
+what it replaced is what it had read, and swaps back if not. The previous version stays in
+`monitors.lua.air-workspaces.bak`. Nothing is saved, and the popup says why, if the file can't be
+read or written, isn't UTF-8 or is over 64 KB, has incomplete or repeated marker lines, or changes
+while saving. If Hyprland reports a new config error after reloading, the previous file is put back.
+Needs coreutils 9.5 or newer (`mv --exchange`).
