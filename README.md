@@ -124,7 +124,8 @@ Everything the popup writes lives on this widget's `shell.json` layout entry
 
 1. Copy this whole directory to `~/.config/omarchy/plugins/<username>.workspaces/`
    (Omarchy plugin ids are `<username>.<name>`; rename the `id` fields in
-   `manifest.json` to match if you use a different directory name).
+   `manifest.json`, and `settingsId` in `Workspaces.qml`, to match if you use a different directory
+   name).
 2. In `~/.config/omarchy/shell.json`, point the `left`/`center`/`right` bar
    layout at it (e.g. replace `omarchy.workspaces` with `<username>.workspaces`).
 3. Save the shell config — it hot-reloads plugins and `shell.json`
@@ -138,5 +139,5 @@ The two fields edit at the end of the text only: type, Backspace, Ctrl+Backspace
 clear, Ctrl+V, Shift+Insert or middle click to paste. A monitor name with characters other than
 letters, digits, `_ . : -` is never written to `monitors.lua`.
 
-Save re-reads `monitors.lua` first. If the file can't be read or written, has only one of the
-block's marker lines, or changes while saving, nothing is saved and the popup says why.
+Save re-reads `monitors.lua` first. If the file can't be read or written, has incomplete or
+repeated marker lines, or changes while saving, nothing is saved and the popup says why.

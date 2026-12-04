@@ -47,11 +47,35 @@ BarWidget {
   // "groups" setting, every monitor shows workspaces 1-10 as one ungrouped
   // range.
   readonly property var defaultColorKeys: ["red", "yellow", "green", "blue", "magenta", "cyan"]
-  readonly property var groups: root.setting("groups", [])
+  readonly property var groups: root.cleanGroups(root.setting("groups", []))
+
+  // shell.json can be edited by hand, so only well-formed values get further.
+  function cleanGroups(value) {
+    var out = []
+    if (!value || typeof value.length !== "number") return out
+    for (var i = 0; i < value.length; i++) {
+      var g = value[i]
+      if (!g || typeof g !== "object") continue
+      var ids = g.ids
+      if (ids !== "*") {
+        var kept = []
+        for (var j = 0; ids && typeof ids !== "string" && j < ids.length; j++) {
+          var n = ids[j]
+          if (typeof n === "number" && n % 1 === 0 && n >= 1 && n <= root.maxWorkspaceId && kept.indexOf(n) === -1) kept.push(n)
+        }
+        ids = kept
+      }
+      out.push({ monitor: String(g.monitor || ""), ids: ids, colorKey: String(g.colorKey || "") })
+    }
+    return out
+  }
 
   // Number colors in the per-monitor scheme: { "DP-1": "red", "DP-2": "#ff8800" }.
   // A value is a key from the theme's colors.toml, or a "#rrggbb" color.
-  readonly property var monitorColors: root.setting("monitorColors", {})
+  readonly property var monitorColors: {
+    var value = root.setting("monitorColors", {})
+    return value && typeof value === "object" ? value : ({})
+  }
 
   // Color of the frame around the focused workspace. Empty means "same as that
   // workspace's number color".
@@ -261,7 +285,7 @@ BarWidget {
   }
 
   function focusWorkspace(id) {
-    if (root.perMonitor && root.blockOf(id) === root.block) {
+    if (root.perMonitor && root.blockOf(id) === root.block && root.isSafeMonitorName(root.monitorName)) {
       root.dispatch("o.workspaces.focus(" + root.slotOf(id) + ", \"" + root.monitorName + "\")")
     } else {
       root.dispatch("hl.dsp.focus({ workspace = \"" + id + "\" })")
@@ -355,7 +379,16 @@ BarWidget {
 
   function idsToText(ids) {
     if (ids === "*" || !ids) return ids === "*" ? "*" : ""
-    return ids.join(",")
+    // Runs of three or more are written as ranges, so long lists fit the field.
+    var sorted = ids.slice().sort(function(a, b) { return a - b })
+    var parts = []
+    for (var i = 0; i < sorted.length; i++) {
+      var end = i
+      while (end + 1 < sorted.length && sorted[end + 1] === sorted[end] + 1) end++
+      if (end - i >= 2) { parts.push(sorted[i] + "-" + sorted[end]); i = end }
+      else parts.push(String(sorted[i]))
+    }
+    return parts.join(",")
   }
 
   // Workspace ids outside 1..maxWorkspaceId are ignored, and every range is
@@ -363,7 +396,7 @@ BarWidget {
   // "1-9999999999" costs at most maxWorkspaceId steps. The field's own
   // maximumLength (idsFieldMaxLength) bounds how many parts a field can hold.
   readonly property int maxWorkspaceId: 100
-  readonly property int idsFieldMaxLength: 64
+  readonly property int idsFieldMaxLength: 256
 
   function parseIdsText(text) {
     var trimmed = String(text || "").trim()
@@ -743,15 +776,24 @@ BarWidget {
     return /^[A-Za-z0-9_.:-]+$/.test(String(name))
   }
 
+  // A saved monitor name as it may be shown: anything unexpected becomes "?",
+  // so it can't be read as markup (and fetch an image, say).
+  function displayName(name) {
+    return String(name).replace(/[^A-Za-z0-9_.:-]/g, "?")
+  }
+
   // The Lua that makes Hyprland behave the classic way. `homes` is the
   // monitor -> pinned workspace ids table the stray-workspace fold uses.
   function classicLua(groupsList) {
-    var homes = []
+    // One entry per monitor: a repeated Lua table key would drop the earlier ids.
+    var byMonitor = new Map()
     for (var i = 0; i < groupsList.length; i++) {
       var g = groupsList[i]
       if (!root.isSafeMonitorName(g.monitor)) continue
-      homes.push('  ["' + g.monitor + '"] = { ' + root.resolveIdsAgainst(groupsList, g).join(", ") + ' },')
+      byMonitor.set(g.monitor, (byMonitor.get(g.monitor) || []).concat(root.resolveIdsAgainst(groupsList, g)))
     }
+    var homes = []
+    byMonitor.forEach(function(ids, name) { homes.push('  ["' + name + '"] = { ' + ids.join(", ") + ' },') })
 
     return [
       '-- Omarchy 3.4 numbers workspaces per monitor (monitor two gets 11-20, ...) and',
@@ -832,6 +874,15 @@ BarWidget {
     return lines.join("\n")
   }
 
+  // Where the lines starting with `marker` begin.
+  function markerLines(text, marker) {
+    var found = []
+    for (var at = text.indexOf(marker); at !== -1; at = text.indexOf(marker, at + 1)) {
+      if (at === 0 || text[at - 1] === "\n") found.push(at)
+    }
+    return found
+  }
+
   // Replaces the managed block and reloads Hyprland. Returns "" on success,
   // otherwise why nothing was saved.
   function syncHyprland(scheme, groupsList) {
@@ -839,11 +890,14 @@ BarWidget {
     if (raw === null) return "Couldn't read monitors.lua, so nothing was saved."
 
     var block = root.hyprBlock(scheme, groupsList)
-    var beginIdx = raw.indexOf(root.hyprPinsBeginMarker)
-    var endIdx = raw.indexOf(root.hyprPinsEndMarker, Math.max(beginIdx, 0))
-    // With only one marker there's no telling what belongs to the block.
-    if ((beginIdx === -1) !== (endIdx === -1))
-      return "monitors.lua has only one of the air.workspaces BEGIN/END marker lines. Fix or remove it, then save again."
+    var begins = root.markerLines(raw, root.hyprPinsBeginMarker)
+    var ends = root.markerLines(raw, root.hyprPinsEndMarker)
+    // Replace only what is unambiguously the block: no markers at all, or one
+    // BEGIN line followed by one END line.
+    if (begins.length !== ends.length || begins.length > 1 || (begins.length === 1 && ends[0] < begins[0]))
+      return "The air.workspaces BEGIN/END marker lines in monitors.lua are incomplete or repeated. Fix or remove them, then save again."
+    var beginIdx = begins.length ? begins[0] : -1
+    var endIdx = ends.length ? ends[0] : -1
 
     var next
     if (beginIdx === -1) {
@@ -859,7 +913,10 @@ BarWidget {
 
     root.hyprWriteFailed = false
     hyprMonitorsFile.setText(next)
-    if (root.hyprWriteFailed) return "Couldn't write monitors.lua, so nothing was saved."
+    // Quickshell can report success although replacing the file failed, so
+    // only what is on disk counts.
+    if (root.hyprWriteFailed || root.readHyprMonitors() !== next)
+      return "Couldn't write monitors.lua, so nothing was saved."
 
     Quickshell.execDetached(["hyprctl", "reload"])
     return ""
@@ -1338,7 +1395,7 @@ BarWidget {
                 }
 
                 ToolTip.visible: disconnectedWarningMouse.containsMouse
-                ToolTip.text: "\"" + row.monitor + "\" isn't currently connected. Its config is kept, but double-check the name if this isn't a temporarily unplugged monitor."
+                ToolTip.text: "\"" + root.displayName(row.monitor) + "\" isn't currently connected. Its config is kept, but double-check the name if this isn't a temporarily unplugged monitor."
                 ToolTip.delay: 400
               }
 
@@ -1408,9 +1465,10 @@ BarWidget {
           color: Commons.Color.urgent
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
+          textFormat: Text.PlainText
           text: (root.disconnectedMonitors.length === 1
-            ? "\"" + root.disconnectedMonitors[0] + "\" isn't"
-            : "\"" + root.disconnectedMonitors.join("\", \"") + "\" aren't")
+            ? "\"" + root.displayName(root.disconnectedMonitors[0]) + "\" isn't"
+            : "\"" + root.disconnectedMonitors.map(root.displayName).join("\", \"") + "\" aren't")
             + " currently connected (see the  marks above). Their config is kept —"
             + " only worth fixing if that's not a temporarily unplugged monitor."
         }
@@ -1465,6 +1523,7 @@ BarWidget {
             }
 
             Text {
+              textFormat: Text.PlainText
               text: monitorRow.monitor
               color: root.popupForeground
               font.family: Style.font.family
